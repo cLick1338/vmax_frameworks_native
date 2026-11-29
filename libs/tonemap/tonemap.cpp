@@ -605,9 +605,16 @@ public:
         return program;
     }
 
+    // Vmax: Use the content peak, clamped to [max(1000, display), 4000] for sane curves.
+    static float effectiveContentMaxLuminance(const Metadata& metadata) {
+        const float floor = std::max(1000.f, metadata.displayMaxLuminance);
+        const float peak = metadata.contentMaxLuminance;
+        if (!std::isfinite(peak) || floor >= 4000.f) return 4000.f;
+        return std::clamp(peak, floor, 4000.f);
+    }
+
     std::vector<ShaderUniform> generateShaderSkSLUniforms(const Metadata& metadata) override {
-        // Hardcode the max content luminance to a "reasonable" level
-        static const constexpr float kContentMaxLuminance = 4000.f;
+        const float kContentMaxLuminance = effectiveContentMaxLuminance(metadata);
         std::vector<ShaderUniform> uniforms;
         uniforms.reserve(5);
         uniforms.push_back({.name = "in_libtonemap_displayMaxLuminance",
@@ -641,7 +648,7 @@ public:
         gains.reserve(colors.size());
 
         // Precompute constants for HDR->SDR tonemapping parameters
-        constexpr double maxInLumi = 4000;
+        const double maxInLumi = effectiveContentMaxLuminance(metadata);
         const double maxOutLumi = metadata.displayMaxLuminance;
 
         const double x1 = maxOutLumi * 0.65;
