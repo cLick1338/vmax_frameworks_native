@@ -20,6 +20,7 @@
 #include <renderengine/RenderEngine.h>
 
 #include <android-base/thread_annotations.h>
+#include <include/core/SkColorFilter.h>
 #include <include/core/SkImageInfo.h>
 #include <include/core/SkSurface.h>
 #include <include/gpu/ganesh/GrBackendSemaphore.h>
@@ -189,6 +190,11 @@ private:
 
     sp<Fence> mLastDrawFence;
     BlurFilter* mBlurFilter = nullptr;
+
+    // Vmax: cached linear-dimming table filter.
+    sk_sp<SkColorFilter> getLinearDimFilter(float ratio);
+    sk_sp<SkColorFilter> mDimTableFilter;
+    float mDimTableRatio = -1.f;
 
     // Object to capture commands send to Skia.
     std::unique_ptr<SkiaCapture> mCapture;

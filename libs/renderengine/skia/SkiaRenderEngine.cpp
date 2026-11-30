@@ -28,6 +28,7 @@
 #include <SkColorSpace.h>
 #include <SkData.h>
 #include <SkGraphics.h>
+#include <SkBitmap.h>
 #include <SkImage.h>
 #include <SkImageFilters.h>
 #include <SkImageInfo.h>
@@ -718,6 +719,46 @@ private:
     AutoBackendTexture::CleanupManager& mMgr;
 };
 
+// Vmax: exact sRGB linear-light dimming via a float LUT (keeps precision for dithering), cached per ratio.
+sk_sp<SkColorFilter> SkiaRenderEngine::getLinearDimFilter(float ratio) {
+    if (mDimTableFilter && ratio == mDimTableRatio) {
+        return mDimTableFilter;
+    }
+    static const sk_sp<SkRuntimeEffect> kEffect = [] {
+        auto [effect, error] = SkRuntimeEffect::MakeForColorFilter(SkString(R"(
+            uniform shader lut;
+            half4 main(half4 c) {
+                if (c.a <= 0.0) return c;
+                float3 u = clamp(c.rgb / c.a, 0.0, 1.0) * 255.0 + 0.5;
+                return half4(lut.eval(float2(u.r, 0.5)).r, lut.eval(float2(u.g, 0.5)).r,
+                             lut.eval(float2(u.b, 0.5)).r, 1.0) * c.a;
+            }
+        )"));
+        LOG_ALWAYS_FATAL_IF(!effect, "linear dim effect: %s", error.c_str());
+        return effect;
+    }();
+    SkBitmap bitmap;
+    bitmap.allocPixels(SkImageInfo::Make(256, 1, kRGBA_F32_SkColorType, kPremul_SkAlphaType));
+    for (int i = 0; i < 256; i++) {
+        const float v = i / 255.f;
+        const float l = ratio * (v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f));
+        const float o = l <= 0.0031308f ? l * 12.92f : 1.055f * std::pow(l, 1.f / 2.4f) - 0.055f;
+        float* px = reinterpret_cast<float*>(bitmap.getAddr(i, 0));
+        px[0] = px[1] = px[2] = o;
+        px[3] = 1.f;
+    }
+    SkBitmap half;
+    half.allocPixels(SkImageInfo::Make(256, 1, kRGBA_F16_SkColorType, kPremul_SkAlphaType));
+    bitmap.readPixels(half.pixmap());
+    half.setImmutable();
+    const auto lut = SkImages::RasterFromBitmap(half)->makeRawShader(
+            SkTileMode::kClamp, SkTileMode::kClamp, SkSamplingOptions(SkFilterMode::kLinear));
+    SkRuntimeEffect::ChildPtr children[] = {lut};
+    mDimTableFilter = kEffect->makeColorFilter(SkData::MakeEmpty(), children);
+    mDimTableRatio = ratio;
+    return mDimTableFilter;
+}
+
 void SkiaRenderEngine::drawLayersInternal(
         const std::shared_ptr<std::promise<FenceResult>>&& resultPromise,
         const DisplaySettings& display, const std::vector<LayerSettings>& layers,
@@ -992,9 +1033,21 @@ void SkiaRenderEngine::drawLayersInternal(
         // The reason of tone shift here is because HDR layers manage white point
         // luminance in linear space, which color pipelines request GAMMA_OETF break
         // without a gamma 2.2 fixup.
+        // Vmax: dimming-only layers use the cheap float-LUT colour filter instead of the runtime effect.
+        const bool linearDimOnly = dimInLinearSpace &&
+                !equalsWithinMargin(1.f, layerDimmingRatio) && layer.colorTransform == mat4() &&
+                !needsToneMapping(layer.sourceDataspace, display.outputDataspace) &&
+                (layer.sourceDataspace & ui::Dataspace::RANGE_MASK) !=
+                        static_cast<int32_t>(ui::Dataspace::RANGE_EXTENDED) &&
+                !layer.luts &&
+                (display.outputDataspace & ui::Dataspace::TRANSFER_MASK) ==
+                        static_cast<int32_t>(ui::Dataspace::TRANSFER_SRGB) &&
+                buffer->getPixelFormat() == PIXEL_FORMAT_RGBA_8888;
+
         const bool requiresLinearEffect = layer.colorTransform != mat4() ||
                 (needsToneMapping(layer.sourceDataspace, display.outputDataspace)) ||
-                (dimInLinearSpace && !equalsWithinMargin(1.f, layerDimmingRatio)) ||
+                (dimInLinearSpace && !equalsWithinMargin(1.f, layerDimmingRatio) &&
+                 !linearDimOnly) ||
                 (!dimInLinearSpace && isExtendedHdr);
 
         // quick abort from drawing the remaining portion of the layer
@@ -1168,7 +1221,12 @@ void SkiaRenderEngine::drawLayersInternal(
         // An A8 buffer will already have the proper color filter attached to
         // its paint, including the displayColorTransform as needed.
         if (!paint.getColorFilter()) {
-            if (!dimInLinearSpace && !equalsWithinMargin(1.0, layerDimmingRatio)) {
+            if (linearDimOnly) {
+                const auto colorFilter = getLinearDimFilter(layerDimmingRatio);
+                paint.setColorFilter(displayColorTransform
+                                             ? displayColorTransform->makeComposed(colorFilter)
+                                             : colorFilter);
+            } else if (!dimInLinearSpace && !equalsWithinMargin(1.0, layerDimmingRatio)) {
                 // If we don't dim in linear space, then when we gamma correct the dimming ratio we
                 // can assume a gamma 2.2 transfer function.
                 static constexpr float kInverseGamma22 = 1.f / 2.2f;
